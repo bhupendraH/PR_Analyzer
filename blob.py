@@ -13,25 +13,24 @@ Usage:
     python3 blob.py status <tenant> <agent> <txn> intake
         The PR intake step stopped the run (REJECTED or NOTHING_TO_DO). Reads
         work/intake/manifest.json itself and behaves like `failed` with the
-        messages [manifest result_message, "Detail: " + manifest detail]. A
-        missing or malformed manifest, or an ACCEPTED one, gives the fixed
-        "unexpected problem" message and "Detail: INTAKE_MANIFEST_MISSING".
+        manifest's result_message. A missing or malformed manifest, or an
+        ACCEPTED one, gives the fixed "unexpected problem" message.
     python3 blob.py status <tenant> <agent> <txn> done|failed <message> [<message> ...]
-        1. Write RUN/<output folder>/run_status.json (all messages), unless the
-           run folder is missing or the agent is unsupported.
-        2. Then, whatever step 1 returned, close the backend execution: POST to
-           STATUS_API_URL (update_agent_execution_log) with execution_id = <txn>,
-           SUCCESS for done, FAIL for failed with the first message (max 255
-           chars) as agent_fail_reason. Body:
+        Close the backend execution: POST to STATUS_API_URL
+        (update_agent_execution_log) with execution_id = <txn>, SUCCESS for
+        done, FAIL for failed with the first message (max 255 chars) as
+        agent_fail_reason. Messages after the first are ignored. Nothing is
+        written to Blob. Body:
            {"execution_id": "<txn>", "agent_execution_status": "SUCCESS"|"FAIL",
             "agent_fail_reason": null | "<first message>", "credit_used": <int>}
         credit_used is read by this script (never passed in) from the top-level
         "credit_used" integer of work/intake/manifest.json, which intake.py
         writes. A missing manifest (run stopped before intake) gives 0; an
         unreadable one gives 0 and "manifest unreadable, credit_used 0" is
-        appended to the status line. It is also recorded in run_status.json, together with
-        the manifest's "notes" as "intake_notes" (at most 50, 300 chars each; the API
-        body is unchanged).
+        appended to the status line.
+        Every well-formed status call first writes work/.status_sent (before
+        the API call, even if that then fails), so run_guard.py (the
+        StopFailure hook) never sends a second update for the run.
 
 Limits: a pull is refused above 60 files or 50 MB of inputs in total; the
 uploaded workbook may be at most 50 MB.
@@ -45,23 +44,21 @@ Environment (an Entra ID app with Storage Blob Data Contributor):
     AZURE_CLIENT_SECRET (optional: in the cloud it is a network secret that the
         sandbox proxy adds to requests to login.microsoftonline.com, so the run
         never sees it; set it in the shell for local use. Never printed.)
-    CLAUDE_CODE_REMOTE_SESSION_ID (optional, recorded in run_status.json)
     STATUS_API_URL (optional: the backend's update_agent_execution_log URL;
         not set = the API is not called)
     ROUTINE_UPDATE_KEY (optional: sent as the X-Routine-Key header to
         STATUS_API_URL; never printed. Omit it if a network secret adds the header.)
 
 Prints exactly one line and exits with:
-    0  PULLED <n> file(s) | UPLOADED <blob path> | UPLOADED <path>; NOTIFIED
+    0  PULLED <n> file(s) | UPLOADED <blob path> | NOTIFIED
+       | STATUS_API_URL not set, API not called
     1  INVALID_TRANSACTION | USAGE ...
     2  NOT_FOUND <RUN>
     3  ERROR <reason>
-    4  UPLOADED <path>; ERROR status API failed (<reason>)
+    4  ERROR status API failed (<reason>)
     5  UNSUPPORTED_AGENT <agent_name>
-`status` lines are "<blob part>; <api part>", where the api part is NOTIFIED,
-"STATUS_API_URL not set, API not called" or "ERROR status API failed (...)".
-Its exit code is the blob part's (2/3/5) if that failed, else 4 if the API
-failed, else 0.
+`status` never touches Blob, so it does not need the AZURE_* variables and
+closes the execution even for an unsupported agent or a missing run folder.
 """
 from __future__ import annotations
 
@@ -70,11 +67,13 @@ import os
 import re
 import sys
 import time
-from datetime import datetime, timezone
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
-import requests
+# `requests` is imported where it is used: run_guard.py may need `status` before
+# setup.sh has installed it, so the status POST falls back to urllib.
 
 _ID = re.compile(r"[A-Za-z0-9_-]+")
 # The agent name may have single spaces between words (the Blob folder is
@@ -89,6 +88,9 @@ MAX_FILES = 60
 MAX_BYTES = 50 * 1024 * 1024
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 MANIFEST_PATH = Path(__file__).resolve().parent / "work" / "intake" / "manifest.json"
+# Written by every well-formed `status` call before the API call; run_guard.py
+# sends nothing once it exists. The cloud task clones fresh, so it starts absent.
+STATUS_MARKER = Path(__file__).resolve().parent / "work" / ".status_sent"
 XLSX_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 USAGE = "USAGE blob.py pull|put|status <tenant_id> <agent_name> <transaction_id> ... (status: done|failed <message>... | intake)"
 
@@ -130,6 +132,7 @@ class AppTokenCredential:
         form = {"grant_type": "client_credentials", "client_id": self._client, "scope": scope}
         if self._secret:
             form["client_secret"] = self._secret
+        import requests
         resp = requests.post(
             f"https://login.microsoftonline.com/{self._tenant}/oauth2/v2.0/token",
             data=form, headers={"Accept": "application/json"}, timeout=60)
@@ -267,24 +270,6 @@ def read_credit_used(path: Path) -> tuple:
     return value, ""
 
 
-def read_intake_notes(path: Path) -> list:
-    """Notes from the intake manifest for run_status.json: at most 50 strings, control
-    characters removed, each cut to 300 characters. Anything unusable gives []."""
-    try:
-        notes = json.loads(path.read_text(encoding="utf-8")).get("notes")
-    except Exception:
-        return []
-    if not isinstance(notes, list):
-        return []
-    out = []
-    for n in notes:
-        if isinstance(n, str):
-            out.append("".join(ch for ch in n if ch.isprintable() or ch == " ")[:300])
-        if len(out) == 50:
-            break
-    return out
-
-
 INTAKE_FALLBACK = ("Something went wrong and the analysis couldn't finish. "
                    "Please try again later or contact support.")
 
@@ -328,15 +313,58 @@ def _body_status_code(resp):
         return "invalid"
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect: urllib then raises HTTPError with the 3xx code."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+class _UrllibResponse:
+    def __init__(self, status_code: int, data: bytes):
+        self.status_code, self._data = status_code, data
+
+    def json(self):
+        return json.loads(self._data.decode("utf-8"))
+
+
+_MAX_RESPONSE_BYTES = 1024 * 1024
+_json_dumps = json.dumps  # _urllib_post's `json` argument shadows the module
+
+
+def _urllib_post(url: str, json: Any = None, headers: Optional[dict] = None,
+                 timeout: float = 30, allow_redirects: bool = False) -> _UrllibResponse:
+    """requests.post stand-in (stdlib only) for notify_api. Never follows redirects."""
+    data = _json_dumps(json).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method="POST",
+                                 headers={**(headers or {}), "Content-Type": "application/json"})
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return _UrllibResponse(resp.status, resp.read(_MAX_RESPONSE_BYTES))
+    except urllib.error.HTTPError as err:
+        with err:
+            return _UrllibResponse(err.code, err.read(_MAX_RESPONSE_BYTES))
+
+
+def _default_post() -> Callable:
+    try:
+        import requests
+    except ImportError:
+        return _urllib_post
+    return requests.post
+
+
 def notify_api(url: str, body: dict, headers: dict, post: Optional[Callable] = None,
                sleep: Callable = time.sleep) -> str:
     """POST the result to the backend. Returns '' on success, else a short reason.
 
     Success = HTTP 2xx and, if the JSON body has a status_code, that it is 200.
     Retries connection errors and 5xx (3 attempts); 4xx is not retried. Never
-    echoes response bodies, headers or exception messages.
+    echoes response bodies, headers or exception messages. Uses `requests` when
+    installed, else the stdlib (same rules).
     """
-    post = post or requests.post
+    post = post or _default_post()
     reason = ""
     for attempt in range(3):
         if attempt:
@@ -362,60 +390,37 @@ def _is_supported_agent(agent: str) -> bool:
     return agent.casefold() == SUPPORTED_AGENT.casefold()
 
 
-def _write_status_blob(ids, state: str, messages, environ, factory,
-                       credit_used: int = 0, intake_notes=()) -> tuple:
-    """Blob part of `status`: write RUN/<output>/run_status.json. Never raises."""
-    if not _is_supported_agent(ids[1]):
-        return 5, f"UNSUPPORTED_AGENT {ids[1]}"
-    for name in ENV_VARS:
-        if not environ.get(name):
-            return 3, f"ERROR {name} not set"
-    run_dir = "/".join(ids)
-    doc = {
-        "tenant_id": ids[0], "agent_name": ids[1], "transaction_id": ids[2],
-        "session_id": environ.get("CLAUDE_CODE_REMOTE_SESSION_ID", ""),
-        "status": state,
-        "credit_used": credit_used,
-        "intake_notes": list(intake_notes),
-        "messages": [m[:1000] for m in messages[:20]],
-        "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-    }
-    try:
-        container = factory(environ)
-        name = f"{run_dir}/{_existing_output_dir(container, run_dir)}/run_status.json"
-        container.upload_blob(name, json.dumps(doc, indent=2).encode("utf-8"), overwrite=True,
-                              content_settings=_content_settings("application/json"))
-        return 0, f"UPLOADED {name}"
-    except _Fail as exc:
-        return exc.code, exc.line
-    except Exception as exc:  # never echo str(exc)
-        return 3, azure_error_line(exc)
-
-
-def _status(ids, state: str, messages, environ, factory,
+def _status(ids, state: str, messages, environ,
             post: Optional[Callable] = None, sleep: Callable = time.sleep,
             manifest_path: Optional[Path] = None) -> tuple:
-    """Write run_status.json, then close the backend execution (execution_id = txn).
-
-    The API part runs whatever the Blob part returned, so the execution is closed
-    even when the run folder is missing or Blob fails.
-    """
+    """Close the backend execution (execution_id = txn). Writes nothing to Blob."""
     credit_used, note = read_credit_used(manifest_path or MANIFEST_PATH)
     suffix = f"; {note}" if note else ""
-    code, line = _write_status_blob(ids, state, messages, environ, factory, credit_used,
-                                    read_intake_notes(manifest_path or MANIFEST_PATH))
     url = environ.get("STATUS_API_URL", "")
     if not url:
-        return code, f"{line}; STATUS_API_URL not set, API not called{suffix}"
+        return 0, f"STATUS_API_URL not set, API not called{suffix}"
+    reason = notify_api(url, execution_body(ids[2], state, messages, credit_used),
+                        status_headers(environ), post=post, sleep=sleep)
+    if reason:
+        return 4, f"ERROR status API failed ({reason}){suffix}"
+    return 0, f"NOTIFIED{suffix}"
+
+
+def status_headers(environ: Mapping[str, str]) -> dict:
     headers = {"Accept": "application/json"}
     key = environ.get("ROUTINE_UPDATE_KEY", "")
     if key:
         headers["X-Routine-Key"] = key
-    reason = notify_api(url, execution_body(ids[2], state, messages, credit_used), headers,
-                        post=post, sleep=sleep)
-    if reason:
-        return (code or 4), f"{line}; ERROR status API failed ({reason}){suffix}"
-    return code, f"{line}; NOTIFIED{suffix}"
+    return headers
+
+
+def write_status_marker() -> None:
+    """Mark this run's one status update as sent. Never blocks the update itself."""
+    try:
+        STATUS_MARKER.parent.mkdir(parents=True, exist_ok=True)
+        STATUS_MARKER.write_text("sent\n", encoding="utf-8")
+    except OSError:
+        pass
 
 
 def _ids_valid(ids) -> bool:
@@ -438,12 +443,13 @@ def run(argv: list, environ: Mapping[str, str],
             (cmd == "status" and extra != ["intake"]
              and (len(extra) < 2 or extra[0] not in ("done", "failed"))):
         return 1, USAGE
-    factory = make_container or globals()["make_container"]
     if cmd == "status":
+        write_status_marker()
         if extra == ["intake"]:
             extra = ["failed", *read_intake_stop(manifest_path or MANIFEST_PATH)]
-        return _status(ids, extra[0], extra[1:], environ, factory, post=post, sleep=sleep,
+        return _status(ids, extra[0], extra[1:], environ, post=post, sleep=sleep,
                        manifest_path=manifest_path)
+    factory = make_container or globals()["make_container"]
     if not _is_supported_agent(ids[1]):
         return 5, f"UNSUPPORTED_AGENT {ids[1]}"
     for name in ENV_VARS:

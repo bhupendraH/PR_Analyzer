@@ -8,7 +8,7 @@ produce ONE Excel workbook in the layout of Outputformat.xlsx: spend patterns,
 supplier concentration, pattern-level anomalies and transaction-level
 exceptions. Work unattended: do not ask questions. If something is ambiguous,
 record the assumption as a run note and continue. Run notes are not written to
-the workbook (the runner records them separately).
+the workbook (the runner lists them in the final reply).
 
 Every check below is a FIXED RULE with fixed thresholds. Two runs on the same
 files must give the same workbook. Your own judgment is limited to

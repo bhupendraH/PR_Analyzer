@@ -111,16 +111,15 @@ run, once, and nothing else:
 python3 blob.py status 'T' 'A' 'X' intake
 ```
 
-`blob.py` reads the intake manifest itself and sends the stored result message
-and detail; you never open `manifest.json`, previews, verdicts, extracted
+`blob.py` reads the intake manifest itself and sends the stored result
+message; you never open `manifest.json`, previews, verdicts, extracted
 files or tables. The final reply is fixed (three lines):
 
-1. `The run stopped at the PR file check. The reason was sent to the backend and saved in run_status.json.`
+1. `The run stopped at the PR file check. The reason was sent to the backend.`
 2. `Detail: <the intake line as printed>`
 3. the `status` output line
 
-Intake notes and `credit_used` reach `run_status.json` and the API
-automatically. On an `ERROR` line there is no
+`credit_used` reaches the API automatically. On an `ERROR` line there is no
 manifest: use section 7 with the section 6 row.
 
 ## 3. Find the files (folder and file names: ignore case)
@@ -137,7 +136,7 @@ A `config.json` in `CONFIG` is ignored (record the run note "config.json ignored
 **Run notes**: the workbook has no Assumptions sheet. Wherever this file or
 `instructions.txt` says to record or note something (an assumption, a fallback,
 the fields present, the files used, checks skipped), keep it as a run note. Run notes go only into
-`run_status.json` (section 5 or 7), never into the workbook.
+the final reply (section 6), never into the workbook or the `status` call.
 
 Rules:
 - `from_month` and `to_month` come **only** from `input.json`. If it is
@@ -206,49 +205,36 @@ Outcomes in `instructions.txt` that end the run:
 
 ```bash
 python3 blob.py put 'T' 'A' 'X' work/out/<file>.xlsx
-python3 blob.py status 'T' 'A' 'X' done "<DONE message>" "<counts line>" "<spend line>" "NOTE <run note>" ...
+python3 blob.py status 'T' 'A' 'X' done "<DONE message>"
 ```
 
 - DONE message: the `DONE` result message from section 6, e.g.
   `Your Purchase Register report for Feb 2025 to Apr 2025 is ready: PR_Analysis_022025_042025.xlsx`
 
-- counts line: `Documents <n> | Suppliers <n> | Exceptions H <n> / M <n> / L <n> / Info <n>`
-- spend line: `Spend Rs <total> | Top supplier <p>% | Top 5 <p>% | HHI <n>`
-  (amount in Indian grouping, e.g. `Rs 1,94,02,357.41`)
-
-Add each run note as one more `"NOTE …"` argument after the spend line.
-`run_status.json` keeps at most 20 messages of 1000 characters each, so that
-leaves 17 notes: group related notes into one message (e.g. all files used in
-one, the fields present in one, all skipped checks in one), keep
-each under 1000 characters, and put the most important first.
+Pass only that one message. Counts, spend, the detail line and run notes go
+into the final reply (section 6), not into `status`.
 
 `put` accepts only an `.xlsx` name of letters, digits, spaces and `. _ ( ) -`.
 Upload exactly one workbook. If the name ends with `_CHECK_FAILED`, use
-`failed` instead of `done`, make the first message the `CHECK_FAILED` result
-message from section 6 instead of the DONE message, and put
-`"Detail: CHECK_FAILED <which check failed>"` right after it (before the counts
-line).
+`failed` instead of `done` and pass the `CHECK_FAILED` result message from
+section 6 instead of the DONE message; the detail line
+`Detail: CHECK_FAILED <which check failed>` goes into the final reply.
 
 If `put` itself fails, do not call `status` here: the `put` line is the
 outcome; finish with section 7.
 
-`status` reads `credit_used` and the notes from the intake manifest by itself
-(0 and none without a manifest), sends `credit_used` to the API and copies the
-notes into `run_status.json` as `intake_notes`. Do not pass either as an
-argument.
+`status` reads `credit_used` from the intake manifest by itself (0 without a
+manifest) and sends it to the API. Do not pass it as an argument.
 
-`status` also closes this run's execution in the backend: it calls the
+`status` closes this run's execution in the backend: it calls the
 `update_agent_execution_log` API (`STATUS_API_URL`) with `execution_id` = `X`,
-`SUCCESS` for `done`, and `FAIL` for `failed` with the **first message** as the
-fail reason (cut to 255 characters). So the first message is always the result
-message. Details, counts, spend and run notes stay in `run_status.json`; they
-are not sent to the API.
+`SUCCESS` for `done`, and `FAIL` for `failed` with the message as the fail
+reason (cut to 255 characters). It writes nothing to Blob.
 
-Call `status` **exactly once per run**, whatever it prints. Its output is
-`<blob part>; <api part>`:
-- It ends `; NOTIFIED` when the backend accepted the update.
-- If it ends `; ERROR status API failed (…)` or
-  `; STATUS_API_URL not set, API not called`, or if the blob part is an `ERROR …`,
+Call `status` **exactly once per run**, whatever it prints:
+- It prints `NOTIFIED` when the backend accepted the update.
+- If it prints `ERROR status API failed (…)` or
+  `STATUS_API_URL not set, API not called`,
   keep your result message unchanged and add the `status` line to the final
   reply (section 6).
 - Never call `status` again, never switch to section 7 because of it, and never
@@ -257,7 +243,7 @@ Call `status` **exactly once per run**, whatever it prints. Its output is
 ## 6. Result messages and final reply
 
 Every run ends with exactly one outcome. The outcome's **result message** is
-the first `status` message (the backend's fail reason) and line 1 of the final
+the `status` message (the backend's fail reason) and line 1 of the final
 reply (except for an intake stop, whose final reply is fixed: see below). Use the wording below exactly, filling only the placeholders:
 
 - `{period}` = `from_month` and `to_month` from `input.json` as 3-letter
@@ -305,14 +291,18 @@ its exact line; for `CHECK_FAILED`, which check failed).
 
 Final reply (for an intake stop, `REJECTED` or `NOTHING_TO_DO` from `prepare`
 or `verify`, it is the fixed three lines of section 2b instead: "The run
-stopped at the PR file check. The reason was sent to the backend and saved in
-run_status.json.", `Detail: <intake line>`, the `status` line):
+stopped at the PR file check. The reason was sent to the backend.",
+`Detail: <intake line>`, the `status` line):
 
 1. Line 1: the result message.
 2. For every outcome except `DONE`: the detail line.
 3. The `status` line, only when section 5 says to add it.
 4. For `DONE` and `CHECK_FAILED`: at most 6 more lines, as in "FINAL REPLY"
    of `instructions.txt`.
+5. The run notes, one line each starting `NOTE `, at most 15 lines: group
+   related notes into one line (e.g. all files used in one, the fields
+   present in one, all skipped checks in one) and put the most important
+   first.
 
 ## 7. When the run stops early
 
@@ -322,17 +312,14 @@ then reply. For intake `REJECTED` and `NOTHING_TO_DO` use the `intake` form
 of section 2b (the same single `status` call, no other arguments). Otherwise:
 
 ```bash
-python3 blob.py status 'T' 'A' 'X' failed "<result message>" "Detail: <old code>" "NOTE <run note>" ...
+python3 blob.py status 'T' 'A' 'X' failed "<result message>"
 ```
 
-The first message must be the outcome's result message from section 6: the
-backend shows it as the fail reason (first 255 characters). The second is the
-detail line. Include any run notes gathered so far, as in section 5. For
-`NOT_FOUND` and `UNSUPPORTED_AGENT` there is usually no folder to write
-`run_status.json` to, so the `status` output usually starts with
-`NOT_FOUND …` / `UNSUPPORTED_AGENT …` again. That is expected. The rules in
-section 5 for `status` output apply here too: call it once, and add its line to
-the reply.
+The message must be the outcome's result message from section 6: the
+backend shows it as the fail reason (first 255 characters). The detail line
+and any run notes gathered so far go into the final reply (section 6). The
+rules in section 5 for `status` output apply here too: call it once, and add
+its line to the reply when section 5 says so.
 
 If that command itself fails, reply with the result message and detail line,
 then the `blob.py` line. Do not retry anything else.
@@ -355,4 +342,7 @@ then the `blob.py` line. Do not retry anything else.
 - Do not print or inspect environment variables. Do not use the network except
   through `blob.py` and `setup.sh`. Never call the backend API yourself
   (`curl` or otherwise); `blob.py status` is the only way to report.
+- `run_guard.py` is run only by Claude Code's StopFailure hook. Never run it
+  and never use its messages yourself. Never create, edit or delete
+  `work/.status_sent` or `work/run_guard.log`.
 - Do not edit, commit or push anything in the repository outside `work/`.

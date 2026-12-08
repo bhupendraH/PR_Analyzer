@@ -153,6 +153,7 @@ def _check_file(intake_dir: Path, e: unpack.FileEntry) -> _FileState:
         return st
     fr.verdict = "PR"
     for t in st.tables:
+        t.notes.extend(checks.quality_notes(t))  # data quality is reported, never a reason to reject
         for k, val in t.entity.items():
             if val and not fr.entity.get(k):
                 fr.entity[k] = val
@@ -193,7 +194,7 @@ def _notes(prep_notes: list[str], states: list[_FileState], month_notes: list[st
             pages = ", ".join(str(p) for p in st.result.ocr_pages)
             notes.append(f"{st.name}: scanned page(s) {pages} read by OCR")
     notes.extend(month_notes)
-    # The reviewer's own reason stays in files[].reviewer_reason only: notes reach run_status.json in Blob.
+    # The reviewer's own reason stays in files[].reviewer_reason only: notes stay in the manifest.
     for st in states:
         if st.dropped_where:
             notes.append(f"{st.name}: {st.dropped_where} reviewer instruction-like location(s) dropped "

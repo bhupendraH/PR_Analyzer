@@ -26,10 +26,6 @@ class Check:
     where: str = ""  # OCR checks: first failing location ("p<page>:L<n>", "page:<n>" or a row location)
 
 
-def _share_ok(good: int, total: int, minimum: float) -> bool:
-    return total == 0 or good / total >= minimum
-
-
 def _amt(v):
     try:
         return parse_amount(v)
@@ -52,13 +48,55 @@ def _gstin_values(t: Table):
             yield i, v
 
 
-def _documents(t: Table) -> "OrderedDict[str, list[int]]":
-    docs: OrderedDict[str, list[int]] = OrderedDict()
+def _supplier_evidence(r: dict) -> list[str]:
+    """What identifies a line's supplier: a valid GSTIN and/or a name, normalised. Placeholders don't count."""
+    out = []
+    g = re.sub(r"\s", "", r.get("supplier_gstin", "")).upper()
+    if g and _gstin_ok(g):
+        out.append("G:" + g)
+    n = re.sub(r"\s", "", r.get("supplier_name", "")).upper()
+    if n:
+        out.append("N:" + n)
+    return out
+
+
+def _split_by_supplier(rows: list[dict], idxs: list[int]) -> list[list[int]]:
+    """Split one doc ref's lines into suppliers. Lines sharing a valid GSTIN or a name are one supplier;
+    a line with neither belongs to the line before it. Two suppliers may use the same doc ref."""
+    parent = list(range(len(idxs)))
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    seen: dict[str, int] = {}
+    for k, i in enumerate(idxs):
+        ev = _supplier_evidence(rows[i])
+        if not ev and k:
+            parent[find(k)] = find(k - 1)
+        for e in ev:
+            if e in seen:
+                parent[find(k)] = find(seen[e])
+            else:
+                seen[e] = k
+    parts: OrderedDict[int, list[int]] = OrderedDict()
+    for k, i in enumerate(idxs):
+        parts.setdefault(find(k), []).append(i)
+    return list(parts.values())
+
+
+def _documents(t: Table) -> "OrderedDict[tuple[str, int], list[int]]":
+    """Rows per document, keyed by (doc ref, supplier part within that doc ref)."""
+    by_ref: OrderedDict[str, list[int]] = OrderedDict()
     for i, r in enumerate(t.rows):
         ref = r.get("doc_ref", "").strip()
         if ref:
-            docs.setdefault(ref, []).append(i)
-    return docs
+            by_ref.setdefault(ref, []).append(i)
+    parts = [((ref, n), part) for ref, idxs in by_ref.items()
+             for n, part in enumerate(_split_by_supplier(t.rows, idxs))]
+    return OrderedDict(sorted(parts, key=lambda kv: kv[1][0]))  # in row order of each document's first line
 
 
 def _arith_docs(t: Table) -> list[tuple[list[int], bool]]:
@@ -77,6 +115,40 @@ def _arith_docs(t: Table) -> list[tuple[list[int], bool]]:
         s = taxable + tax
         out.append((idxs, abs(s - _num(first["invoice_total"])) <= limits.ARITH_TOL))
     return out
+
+
+def _arith_possible(m: set) -> bool:
+    return {"taxable", "invoice_total"} <= m and bool(m & set(_TAX))
+
+
+def quality_notes(t: Table) -> list[str]:
+    """Data-quality findings as run-note text. They never reject a file.
+
+    Each note gives a count and the first failing row location, never cell text.
+    """
+    m = set(t.mapping)
+    notes: list[str] = []
+
+    def note(bad: list[int], total: int, what: str) -> None:
+        if bad:
+            notes.append(f"{len(bad)} of {total} {what} (first at {t.locations[bad[0]]})")
+
+    if "doc_ref" in m:
+        note([i for i, r in enumerate(t.rows) if not r.get("doc_ref", "").strip()], len(t.rows),
+             "rows have no document reference")
+    if "supplier_gstin" in m:
+        gv = list(_gstin_values(t))
+        note([i for i, v in gv if not _gstin_ok(v)], len(gv), "supplier GSTINs are not valid")
+    if "invoice_date" in m:
+        dv = [(i, r["invoice_date"].strip()) for i, r in enumerate(t.rows) if r.get("invoice_date", "").strip()]
+        note([i for i, v in dv if parse_date(v) is None], len(dv), "invoice dates could not be read")
+    av = [(i, r[f]) for i, r in enumerate(t.rows) for f in _MONEY if f in m and r.get(f, "").strip()]
+    note([i for i, v in av if _amt(v) is None], len(av), "amounts are not numbers")
+    if _arith_possible(m):
+        docs = _arith_docs(t)
+        note([idxs[0] for idxs, ok in docs if not ok], len(docs),
+             f"invoices: taxable + tax differs from invoice total by more than ₹{limits.ARITH_TOL:g}")
+    return notes
 
 
 def _page_of(loc: str) -> int:
@@ -113,24 +185,7 @@ def run_checks(t: Table) -> list[Check]:
         return checks
     coverage()
 
-    n = len(t.rows)
-    add("doc_ref", _share_ok(sum(1 for r in t.rows if r.get("doc_ref", "").strip()), n, limits.DOC_REF_MIN),
-        "doc_ref_blank")
-
-    if "supplier_gstin" in m:
-        vals = [v for _, v in _gstin_values(t)]
-        add("supplier_gstin", _share_ok(sum(_gstin_ok(v) for v in vals), len(vals), limits.GSTIN_MIN), "gstin_invalid")
-
-    dv = [r["invoice_date"].strip() for r in t.rows if "invoice_date" in m and r.get("invoice_date", "").strip()]
-    add("dates", _share_ok(sum(parse_date(v) is not None for v in dv), len(dv), limits.DATE_MIN), "dates_invalid")
-
-    av = [r[f] for r in t.rows for f in _MONEY if f in m and r.get(f, "").strip()]
-    add("amounts", _share_ok(sum(_amt(v) is not None for v in av), len(av), limits.AMOUNT_MIN), "amounts_invalid")
-
-    arith_possible = {"taxable", "invoice_total"} <= m and bool(m & set(_TAX))
-    if arith_possible:
-        docs = _arith_docs(t)
-        add("arithmetic", _share_ok(sum(g for _, g in docs), len(docs), limits.ARITH_MIN), "totals_mismatch")
+    arith_possible = _arith_possible(m)
 
     if "spend_value" in m:
         same = "invoice_total" in m and t.mapping["spend_value"] == t.mapping["invoice_total"]

@@ -53,11 +53,6 @@ _NOT_PR = "the columns a Purchase Register needs were not found"
 CHECK_SENTENCES = {
     "missing_fields": _NOT_PR,
     "no_rows": "no data rows were found",
-    "doc_ref_blank": "most rows have no document reference",
-    "gstin_invalid": "the column taken as supplier GSTIN mostly does not hold valid GSTINs",
-    "dates_invalid": "the invoice dates could not be read",
-    "amounts_invalid": "the amount columns hold values that are not numbers",
-    "totals_mismatch": "taxable value plus tax does not match the invoice totals",
     "spend_includes_tax": "the value column includes tax",
     "customer_side": "it looks like a sales (customer-side) register",
     "rows_dropped": "some rows could not be read",

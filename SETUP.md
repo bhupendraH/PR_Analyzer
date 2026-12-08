@@ -32,11 +32,11 @@ are matched ignoring case.
   output/                    written by the run
 ```
 
-The run writes `output/PR_Analysis_<from>_<to>.xlsx` (e.g.
-`PR_Analysis_022025_042025.xlsx`) and `output/run_status.json` (`status`
-`done` or `failed`, with the result line, a counts line, a spend line and the
-run notes), into an existing `Output/` folder if there is one. A re-run
-overwrites them.
+The run writes only `output/PR_Analysis_<from>_<to>.xlsx` (e.g.
+`PR_Analysis_022025_042025.xlsx`), into an existing `Output/` folder if there
+is one. A re-run overwrites it. The result reaches the backend through the
+status API; the detail line, counts, spend and run notes are only in the
+session's final reply.
 
 ### PR intake
 
@@ -54,7 +54,7 @@ reads only the tables it makes, never the raw files.
 - A bad file stops the whole run: it is never skipped silently.
 - `tesseract-ocr` is installed best effort by `setup.sh`; without it a
   scanned PDF stops the run with `OCR_UNAVAILABLE`.
-- `run_status.json` holds the intake notes (`intake_notes`) and `credit_used`.
+- `credit_used` from the intake manifest is sent with the status API call.
 
 ### Changing the template
 
@@ -93,42 +93,85 @@ Entra app and environment settings; its environment can be reused.
 
 ## Backend execution status
 
-Every run except `INVALID_TRANSACTION` ends with `blob.py status`, which writes
-`output/run_status.json` and then closes the run's execution in the backend:
+Every run except `INVALID_TRANSACTION` ends with `blob.py status`, which closes
+the run's execution in the backend (it writes nothing to Blob):
 
 ```
 POST $STATUS_API_URL
 X-Routine-Key: $ROUTINE_UPDATE_KEY
 Content-Type: application/json
 
-{"execution_id": "<transaction_id>", "agent_execution_status": "SUCCESS"}
+{"execution_id": "<transaction_id>", "agent_execution_status": "SUCCESS",
+ "agent_fail_reason": null, "credit_used": <n>}
 {"execution_id": "<transaction_id>", "agent_execution_status": "FAIL",
- "agent_fail_reason": "<result message, max 255 chars>"}
+ "agent_fail_reason": "<result message, max 255 chars>", "credit_used": <n>}
 ```
 
 - `SUCCESS` only for `DONE`; every other outcome (including `CHECK_FAILED`
   and `NOTHING_TO_DO`) is `FAIL` with its plain-English result message as the
   reason (see `RUNNER.md` section 6). The technical code is not sent; it is the
-  `Detail:` message in `run_status.json`.
+  `Detail:` line of the session's final reply.
 - Accepted = HTTP 2xx and, if the response body has `status_code`, it is 200.
   Connection errors and 5xx are retried (3 attempts); 4xx is not. Redirects
   are never followed.
-- Exactly one call per execution; the API is called even if writing
-  `run_status.json` failed.
-- Counts, spend and run notes are not in this call; they stay in
-  `output/run_status.json` in Blob.
-- The backend should time out executions left `INITIATED`: a run that never
-  starts, or dies before `status`, sends nothing.
+- Exactly one call per execution. `status` needs no Azure access, so the
+  execution is closed even when the run folder is missing or Blob fails.
+- Counts, spend and run notes are not in this call; they are only in the
+  session's final reply.
+- A run that dies on a Claude API error (usage limit, overload, ...) before
+  `status` is closed by the StopFailure hook (next section). The backend
+  should still time out executions left `INITIATED`: a run that never starts,
+  or whose session is killed outright, sends nothing.
+
+### Usage-limit guard (StopFailure hook)
+
+If the Claude usage limit runs out mid-run, the model can no longer call
+`status`. `.claude/settings.json` registers a Claude Code `StopFailure` hook
+that runs `python3 "$CLAUDE_PROJECT_DIR/run_guard.py"` (timeout 120 s) when the
+session ends on a Claude API error. Claude Code runs it without the model, so
+it costs no tokens and works after the limit is reached. It sends the same
+call as `status`: `FAIL`, `credit_used: 0`, and the reason below.
+
+- **Only `StopFailure`.** `Stop` fires after every agent turn (it would fail
+  runs that go on to succeed); `SessionEnd` hooks get only 1.5 s.
+- **One update per run.** Every well-formed `blob.py status` call writes
+  `work/.status_sent` before calling the API (even if the API then fails). The
+  hook sends nothing once that file exists, and writes it itself before its
+  own call, so a second `StopFailure` sends nothing either.
+- **IDs only from the fire payload**: the first user message in the session
+  transcript with a `"transaction_id": "..."` field, before the agent's first
+  reply, validated with the same rules as `status`. Tool results, meta entries
+  and compact summaries are never read. No valid IDs = nothing sent.
+- **Works before setup.** If `requests` is not installed yet, the POST falls
+  back to Python's `urllib` with the same no-redirect, retry and success rules.
+- **Never affects the session.** Always exits 0 and prints nothing. One line
+  per firing goes to `work/run_guard.log` (gone with the sandbox; the backend
+  record is the lasting evidence). Exceptions are logged by type only.
+- **Skipped locally**: on Windows or when `STATUS_API_URL` is unset.
+
+| Hook `error` | `agent_fail_reason` |
+|---|---|
+| `rate_limit`, `billing_error` | `The run stopped because the Claude usage limit was reached. Please run it again after the limit resets.` + ` Limit resets <time>.` when the error text has one, e.g. ` Limit resets 7:40pm (Asia/Calcutta).` |
+| anything else | `The run stopped because of a problem with the Claude service. Please try again later.` |
+
+To find usage-limit failures in the backend, match `The run stopped because
+the Claude usage limit was reached`. These texts are shared with the other
+agents (same backend filter): change them only together.
+
+Not covered: a session killed outright (container stopped, timeout, crash)
+fires no hook, and a run that ends normally without calling `status` is not
+reported. After the first real usage-limit hit, check that the execution shows
+the usage-limit reason rather than timing out.
 - If the routine key has been shared anywhere (chat, screenshots, commits), ask
   the backend team for a new one.
 
 `.claude/settings.json` pre-approves `python3 blob.py pull|put|status`,
 `python3 intake.py prepare|verify` and `bash setup.sh`, so the unattended run never waits on a permission prompt.
 
-| `status` line ends with | Likely cause |
+| `status` line | Likely cause |
 |---|---|
-| `; NOTIFIED` | backend accepted the update |
-| `; STATUS_API_URL not set, API not called` | variable missing from the environment |
+| `NOTIFIED` | backend accepted the update |
+| `STATUS_API_URL not set, API not called` | variable missing from the environment |
 | `ERROR status API failed (ConnectionError)` | backend host not in allowed domains, or backend down |
 | `ERROR status API failed (HTTP 401)` / `(HTTP 403)` | routine key missing, wrong or rotated |
 | `ERROR status API failed (HTTP 3xx)` | `STATUS_API_URL` redirects (e.g. `http` instead of `https`) |
@@ -160,16 +203,16 @@ inspect environment variables.
 
 ## Result messages
 
-The session's final reply starts with a plain-English result message;
-`run_status.json` records the same message first, and the backend gets
+The session's final reply starts with a plain-English result message, and the
+backend gets
 `SUCCESS` for `DONE` and `FAIL` (with the message as the reason) for all
 others except `INVALID_TRANSACTION`. The exact wording per outcome is in
 `RUNNER.md` section 6, which the run follows.
 
 Intake stops (`REJECTED …`, `NOTHING_TO_DO …`) are reported with `python3 blob.py status 'T' 'A' 'X' intake`: `blob.py` reads the manifest and sends its message and detail.
 
-For failures, the outcome code below is on a `Detail:` line (2nd message in
-`run_status.json`, line 2 of the final reply), for support:
+For failures, the outcome code below is on a `Detail:` line (line 2 of the
+final reply), for support:
 
 | Outcome code | Meaning |
 |---|---|
@@ -184,7 +227,7 @@ For failures, the outcome code below is on a `Detail:` line (2nd message in
 | `REJECTED SCAN_UNREADABLE …` | a scanned page could not be read reliably |
 | `REJECTED OCR_UNAVAILABLE …` | scanned PDF found but tesseract is not installed |
 | `REJECTED TOO_MANY_SCAN_PAGES …` | more than 200 scanned pages |
-| `NOT_FOUND <tenant>/<agent>/<txn>` | run folder empty or missing (no `run_status.json` written; backend still gets `FAIL`) |
+| `NOT_FOUND <tenant>/<agent>/<txn>` | run folder empty or missing (backend still gets `FAIL`) |
 | `UNSUPPORTED_AGENT <agent_name>` | only `Purchase Register Analyzer` is handled; Blob not touched; backend still gets `FAIL` |
 | `INVALID_TRANSACTION` | payload is not three IDs of letters, digits, `-`, `_` (the agent name may also have single spaces between words); nothing is called |
 | `ERROR <reason>` | input.json or template missing or invalid, PR columns not found, intake error, Azure error (type/status/code only) |
@@ -211,9 +254,27 @@ Set the four `AZURE_*` variables above plus `AZURE_CLIENT_SECRET` in the shell
 ```
 
 Leave `STATUS_API_URL` unset locally unless you mean to close that execution in
-the backend: `status` then writes `run_status.json` and prints
-`…; STATUS_API_URL not set, API not called`. The backend accepts only one update
+the backend: `status` then does nothing and prints
+`STATUS_API_URL not set, API not called`. The backend accepts only one update
 per execution.
+
+`status` writes `work/.status_sent`. On Linux/WSL with `STATUS_API_URL` set,
+delete it between manual runs, or `run_guard.py` will skip. Manual hook test
+(Linux or WSL only: Git Bash's Python reports `win32` and is skipped), with a
+throwaway UAT execution ID:
+
+```bash
+mkdir -p /tmp/rg && cat > /tmp/rg/t.jsonl <<'EOF'
+{"type":"user","message":{"content":"{\"tenant_id\":\"T1\",\"agent_name\":\"Purchase Register Analyzer\",\"transaction_id\":\"<THROWAWAY_EXECUTION_ID>\"}"}}
+EOF
+rm -f work/.status_sent
+echo '{"hook_event_name":"StopFailure","error":"rate_limit","error_details":"resets 7:40pm (Asia/Calcutta)","transcript_path":"/tmp/rg/t.jsonl"}' \
+  | STATUS_API_URL='<UAT url>' ROUTINE_UPDATE_KEY='<key>' python3 run_guard.py
+tail -1 work/run_guard.log
+```
+
+Expect `StopFailure: sent FAIL for <id> (rate_limit): NOTIFIED`; run it again
+and the log says `StopFailure: skipped, status already sent`.
 
 ## Local environment
 
@@ -223,7 +284,8 @@ python -m venv myenv
 ```
 
 `tests/` (kept local, not pushed) covers `blob.py` (the API body, the success
-rule, retries, no redirects, that no key or response text is printed) and
+rule, retries, no redirects, that no key or response text is printed, the
+`work/.status_sent` marker, the stdlib fallback), `run_guard.py` and
 `intake.py`. Run it with `.\myenv\Scripts\python.exe -m pytest tests -q`.
 
 The analysis itself is defined by `instructions.txt` and has no automated

@@ -12,10 +12,14 @@ backend. It is limited by design:
 
 - it reads only `<tenant_id>/<agent_name>/<transaction_id>/` from the run payload
   (IDs are validated; no other folder can be reached);
-- it writes only the workbook and `run_status.json`, into that folder's `output/`;
+- it writes only the workbook, into that folder's `output/`;
 - it never deletes anything;
-- `python3 blob.py status` is the only way to report the run's result to the
-  backend (`update_agent_execution_log`); it is called exactly once per run;
+- `python3 blob.py status` is the only way the run reports its result to the
+  backend (`update_agent_execution_log`); it is called exactly once per run.
+  If the session dies on a Claude API error (such as the usage limit) before
+  that call, Claude Code's StopFailure hook runs `run_guard.py`, which sends
+  the FAIL update instead. `run_guard.py` is run only by Claude Code's
+  StopFailure hook. Never run it and never use its messages yourself.
 - it uses the credentials configured in the task's cloud environment, which the
   run never prints or inspects.
 
