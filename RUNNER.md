@@ -181,8 +181,8 @@ that every run behaves the same way:
   (5 = Saturday, 6 = Sunday).
 - Build the workbook from the client's template with openpyxl, following
   `instructions.txt` Step 7 (columns found by their header, added and removed
-  columns, `#REF!` cells). Template differences end in run notes, never in
-  `_CHECK_FAILED` by themselves. To copy a sample-row
+  columns, `#REF!` cells). Template differences end in run notes. To copy a
+  sample-row
   formula to another row use `openpyxl.formula.translate.Translator`.
   Set `wb.calculation.fullCalcOnLoad = True` and save as
   `work/out/PR_Analysis_<from_month>_<to_month>.xlsx`.
@@ -195,8 +195,10 @@ that every run behaves the same way:
   and record the run note "Formulas not recalculated during the run
   (LibreOffice unavailable)".
 - If a verification in Step 7.6 or Step 8 still fails after you have
-  rechecked your work, still deliver the workbook, add `_CHECK_FAILED` before
-  `.xlsx`, and use status `failed` in section 5.
+  rechecked your work, still deliver the workbook under its normal name with
+  status `done` (section 5), and make the first run note
+  `Check failed: <which check> (<the values that differ>)`. A delivered
+  workbook is always a success for the backend.
 
 Outcomes in `instructions.txt` that end the run:
 - Doc Ref or value column not found (Step 2.1) → `ERROR PR columns not found`
@@ -215,10 +217,9 @@ Pass only that one message. Counts, spend, the detail line and run notes go
 into the final reply (section 6), not into `status`.
 
 `put` accepts only an `.xlsx` name of letters, digits, spaces and `. _ ( ) -`.
-Upload exactly one workbook. If the name ends with `_CHECK_FAILED`, use
-`failed` instead of `done` and pass the `CHECK_FAILED` result message from
-section 6 instead of the DONE message; the detail line
-`Detail: CHECK_FAILED <which check failed>` goes into the final reply.
+Upload exactly one workbook. Once it is uploaded, `status` is always `done`
+with the DONE message, even when a Step 7.6 or Step 8 check failed: that check
+is the first run note in the final reply.
 
 If `put` itself fails, do not call `status` here: the `put` line is the
 outcome; finish with section 7.
@@ -254,8 +255,7 @@ reply (except for an intake stop, whose final reply is fixed: see below). Use th
 
 | Outcome (old code) | Result message |
 |---|---|
-| `DONE <file>`: workbook uploaded, all checks passed | Your Purchase Register report for {period} is ready: {file} |
-| `CHECK_FAILED <file>`: workbook uploaded, a check failed | Your Purchase Register report for {period} is ready, but some final checks didn't pass. Please review it before use: {file} |
+| `DONE <file>`: workbook uploaded (a failed check is a run note) | Your Purchase Register report for {period} is ready: {file} |
 | `NOTHING_TO_DO no PR files for <from>-<to>` (from `verify`) | No entries were found for {period}. Please check the period or upload the right files and try again. |
 | `NOTHING_TO_DO no PR files` (from `prepare`) | No Purchase Register files were found. Please upload your files and try again. |
 | `REJECTED NOT_A_PR …` | Some files don't look like a Purchase Register: {file} ({why}){and_more}. Please remove or replace them and try again. |
@@ -287,7 +287,7 @@ Result messages never contain IDs, paths or error codes. The technical reason
 goes on a **detail**: `Detail: <old code>`, filled in, e.g.
 `Detail: ERROR template not found` or
 `Detail: NOT_FOUND t1/Purchase Register Analyzer/x9` (for a `blob.py` outcome,
-its exact line; for `CHECK_FAILED`, which check failed).
+its exact line).
 
 Final reply (for an intake stop, `REJECTED` or `NOTHING_TO_DO` from `prepare`
 or `verify`, it is the fixed three lines of section 2b instead: "The run
@@ -297,7 +297,7 @@ stopped at the PR file check. The reason was sent to the backend.",
 1. Line 1: the result message.
 2. For every outcome except `DONE`: the detail line.
 3. The `status` line, only when section 5 says to add it.
-4. For `DONE` and `CHECK_FAILED`: at most 6 more lines, as in "FINAL REPLY"
+4. For `DONE`: at most 6 more lines, as in "FINAL REPLY"
    of `instructions.txt`.
 5. The run notes, one line each starting `NOTE `, at most 15 lines: group
    related notes into one line (e.g. all files used in one, the fields

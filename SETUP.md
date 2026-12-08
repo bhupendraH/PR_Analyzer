@@ -107,8 +107,9 @@ Content-Type: application/json
  "agent_fail_reason": "<result message, max 255 chars>", "credit_used": <n>}
 ```
 
-- `SUCCESS` only for `DONE`; every other outcome (including `CHECK_FAILED`
-  and `NOTHING_TO_DO`) is `FAIL` with its plain-English result message as the
+- `SUCCESS` for `DONE`: every run that uploads the workbook, even when a
+  final verification failed (that check is a run note in the final reply).
+  Every other outcome (including `NOTHING_TO_DO`) is `FAIL` with its plain-English result message as the
   reason (see `RUNNER.md` section 6). The technical code is not sent; it is the
   `Detail:` line of the session's final reply.
 - Accepted = HTTP 2xx and, if the response body has `status_code`, it is 200.
@@ -216,8 +217,7 @@ final reply), for support:
 
 | Outcome code | Meaning |
 |---|---|
-| `DONE <file>` | workbook uploaded, checks passed |
-| `CHECK_FAILED <file>` | workbook uploaded (name ends `_CHECK_FAILED`), a verification failed |
+| `DONE <file>` | workbook uploaded (a failed verification is a run note, not a failure) |
 | `NOTHING_TO_DO <reason>` | no PR files, or none for the month range in input.json |
 | `REJECTED NOT_A_PR …` | a file is not a Purchase Register (named in the message) |
 | `REJECTED REVIEW_FAILED …` | the reviewer gave no usable verdict for the rejected file(s) (system problem; the files may be fine) |

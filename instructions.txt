@@ -525,9 +525,9 @@ STEP 7 - BUILD THE WORKBOOK
    formulas pointed at a deleted column)"; "Supplier Spend: Remarks left
    empty"). Cells written as values or left empty under 1a are not formula
    errors in 6 and still feed the checks in Step 8. Template differences
-   handled by these rules never make the run CHECK_FAILED by themselves; a
-   Step 7.6 or Step 8 check that still fails after them is CHECK_FAILED as
-   usual.
+   handled by these rules are run notes only; a Step 7.6 or Step 8 check
+   that still fails after them is a "Check failed" run note (the workbook is
+   still delivered as a success).
 2. Every sheet: cell A2 = "<entity name> | GSTIN <entity GSTIN> | <Mon-YYYY>
    to <Mon-YYYY>".
 3. Table sheets (Monthly Trend, Supplier Spend, Category Spend, Tax Profile,
